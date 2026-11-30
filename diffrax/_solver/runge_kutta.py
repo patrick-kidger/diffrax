@@ -180,7 +180,12 @@ Let `k` denote the number of stages of the solver.
     differenced against `b_sol` prior to evaluation. (i.e. `b_error` gives the linear
     combination for producing the error estimate directly, not for producing some
     alternate solution that is compared against the main solution).
-- `c`: the time increments used in the Butcher tableau.
+- `c1`: the time of the first stage as a fraction of the step, measured from its
+    start. Defaults to `0.0`, so the first stage is evaluated at the start of the
+    step. For an implicit first stage, set this to the first node of your tableau.
+- `c`: a NumPy array of shape `(k - 1,)` giving the corresponding fractions for
+    stages 2 through `k`. For example, the last stage is evaluated at the end of
+    the step if its fraction is `1`.
 - `a_diagonal`: optional. The diagonal of the Butcher tableau. Should be `None` or a
     NumPy array of shape `(k,)`. Used for diagonal implicit Runge--Kutta methods only.
 - `a_predictor`: optional. Used in a similar way to `a_lower`; specifies the linear
