@@ -446,3 +446,91 @@ def test_t0_at_jump_time():
     # What used to happen was something very weird where we'd oscillate across the
     # jump time.
     assert sol.result == diffrax.RESULTS.successful
+
+
+# https://github.com/patrick-kidger/diffrax/issues/810
+@pytest.mark.parametrize("kind", ["jump_ts", "step_ts"])
+def test_clip_snaps_within_few_ulps_no_sliver(kind):
+    edges = jnp.linspace(0.0, 1.0, 25)
+    ts = edges[1:-1]
+    step_ts = ts if kind == "step_ts" else None
+    jump_ts = ts if kind == "jump_ts" else None
+    controller = diffrax.ClipStepSizeController(
+        diffrax.PIDController(rtol=1e-6, atol=1e-6),
+        step_ts=step_ts,
+        jump_ts=jump_ts,
+    )
+    sol = diffrax.diffeqsolve(
+        diffrax.ODETerm(lambda t, y, args: -15.0 * y),
+        diffrax.Tsit5(),
+        0.0,
+        1.0,
+        1 / 24,
+        jnp.array(1.0),
+        stepsize_controller=controller,
+        saveat=diffrax.SaveAt(steps=True),
+        max_steps=4096,
+    )
+    assert sol.result == diffrax.RESULTS.successful
+    assert sol.ts is not None
+    n = int(sol.stats["num_steps"])
+    lengths = jnp.diff(jnp.concatenate([jnp.array([0.0]), sol.ts[:n]]))
+    assert int(jnp.sum(lengths < 1e-10)) == 0
+
+    # With factormax=1.0 the controller cannot regrow after a sliver step; snapping
+    # avoids hitting max_steps.
+    controller_const = diffrax.ClipStepSizeController(
+        diffrax.PIDController(rtol=1e-3, atol=1e-3, factormax=1.0),
+        step_ts=step_ts,
+        jump_ts=jump_ts,
+    )
+    sol_const = diffrax.diffeqsolve(
+        diffrax.ODETerm(lambda t, y, args: -1.0 * y),
+        diffrax.Tsit5(),
+        0.0,
+        1.0,
+        1 / 24,
+        jnp.array(1.0),
+        stepsize_controller=controller_const,
+        saveat=diffrax.SaveAt(t1=True),
+        max_steps=200,
+    )
+    assert sol_const.result == diffrax.RESULTS.successful
+    assert int(sol_const.stats["num_steps"]) == 24
+
+
+def test_clip_and_snap_respects_rejected_step_and_closer_target():
+    from diffrax._step_size_controller.clip import _clip_and_snap_t
+
+    t0 = jnp.array(0.0, dtype=jnp.float64)
+    target = jnp.array(0.5, dtype=jnp.float64)
+    near = eqxi.prevbefore(eqxi.prevbefore(target))
+    assert _clip_and_snap_t(near, t0, target, jnp.array(True)) == target
+    # On a rejected step, do not snap forward past the shrunken proposal.
+    assert _clip_and_snap_t(near, t0, target, jnp.array(False)) == near
+    # Infinite target (no remaining clip time) must leave `t` untouched.
+    assert _clip_and_snap_t(near, t0, jnp.array(jnp.inf), jnp.array(True)) == near
+
+    # When `step_ts` lies a few ULP before `prevbefore(jump_ts)`, snapping must stop
+    # at `step_ts` rather than skipping over it to `jump_ts`.
+    jump_t = jnp.array(0.5, dtype=jnp.float64)
+    step_t = eqxi.prevbefore(eqxi.prevbefore(eqxi.prevbefore(jump_t)))
+    sol = diffrax.diffeqsolve(
+        diffrax.ODETerm(lambda t, y, args: -y),
+        diffrax.Tsit5(),
+        0.0,
+        1.0,
+        0.5,
+        jnp.array(1.0),
+        stepsize_controller=diffrax.ClipStepSizeController(
+            diffrax.PIDController(rtol=1e-6, atol=1e-6),
+            step_ts=[step_t],
+            jump_ts=[jump_t],
+        ),
+        saveat=diffrax.SaveAt(steps=True),
+        max_steps=100,
+    )
+    assert sol.result == diffrax.RESULTS.successful
+    assert sol.ts is not None
+    assert jnp.any(sol.ts == step_t)
+    assert jnp.any(sol.ts == eqxi.nextafter(jump_t))
