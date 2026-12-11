@@ -25,6 +25,142 @@ def test_half_solver():
     )
 
 
+# https://github.com/patrick-kidger/diffrax/issues/71
+@pytest.mark.parametrize(
+    "base_solver,nesting",
+    [
+        (diffrax.Euler(), 1),
+        (diffrax.Heun(), 1),
+        (diffrax.Tsit5(), 1),
+        (diffrax.Euler(), 2),
+    ],
+)
+def test_half_solver_dense_output(base_solver, nesting):
+    term = diffrax.ODETerm(lambda t, y, args: (y[0], -0.5 * y[1]))
+    t0 = 0.0
+    t1 = 1.0
+    dt0 = 0.5
+    y0 = (jnp.array(1.0), jnp.array([2.0, -1.0]))
+
+    solver = base_solver
+    for _ in range(nesting):
+        solver = diffrax.HalfSolver(solver)
+
+    sol = diffrax.diffeqsolve(
+        term,
+        solver,
+        t0,
+        t1,
+        dt0,
+        y0,
+        saveat=diffrax.SaveAt(steps=True, dense=True),
+    )
+    ref_sol = diffrax.diffeqsolve(
+        term,
+        base_solver,
+        t0,
+        t1,
+        dt0 / (2**nesting),
+        y0,
+        saveat=diffrax.SaveAt(steps=True, dense=True),
+    )
+
+    # Dense output matches saved steps with no discontinuities at step boundaries.
+    assert tree_allclose(sol.evaluate(0.5, left=True), sol.evaluate(0.5, left=False))
+    assert tree_allclose(sol.evaluate(0.5), jtu.tree_map(lambda a: a[0], sol.ys))
+    assert tree_allclose(sol.evaluate(1.0), jtu.tree_map(lambda a: a[1], sol.ys))
+
+    # Matches the base solver run at half step size everywhere (values and derivatives).
+    for t in (0.0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0):
+        t_arr = jnp.asarray(t)
+        for left in (True, False):
+            assert tree_allclose(
+                sol.evaluate(t_arr, left=left), ref_sol.evaluate(t_arr, left=left)
+            )
+            assert tree_allclose(
+                sol.derivative(t_arr, left=left), ref_sol.derivative(t_arr, left=left)
+            )
+            _, jvp_deriv = jax.jvp(
+                lambda _t: sol.evaluate(_t, left=left),
+                (t_arr,),
+                (jnp.ones_like(t_arr),),
+            )
+            assert tree_allclose(sol.derivative(t_arr, left=left), jvp_deriv)
+
+    # Local HalfSolver interpolation also supports increment evaluation on PyTrees.
+    solver_state = solver.init(term, t0, t0 + dt0, y0, None)
+    _, _, dense_info, _, _ = solver.step(
+        term, t0, t0 + dt0, y0, None, solver_state, made_jump=False
+    )
+    local_interp = solver.interpolation_cls(t0=t0, t1=t0 + dt0, **dense_info)
+    inc = local_interp.evaluate(0.1, 0.4)
+    expected_inc = jtu.tree_map(
+        lambda a, b: a - b, local_interp.evaluate(0.4), local_interp.evaluate(0.1)
+    )
+    assert tree_allclose(inc, expected_inc)
+
+
+# https://github.com/patrick-kidger/diffrax/issues/71
+def test_half_solver_dense_adaptive_and_backward():
+    term = diffrax.ODETerm(lambda t, y, args: y)
+    solver = diffrax.HalfSolver(diffrax.Euler())
+
+    # Adaptive solve with SaveAt(ts=..., dense=True, steps=True)
+    ts = jnp.linspace(0.0, 1.0, 11)
+    sol = diffrax.diffeqsolve(
+        term,
+        solver,
+        t0=0.0,
+        t1=1.0,
+        dt0=0.25,
+        y0=jnp.array(1.0),
+        stepsize_controller=diffrax.PIDController(rtol=1e-3, atol=1e-6),
+        saveat=diffrax.SaveAt(
+            subs=[diffrax.SubSaveAt(ts=ts), diffrax.SubSaveAt(steps=True)],
+            dense=True,
+        ),
+    )
+    assert sol.ts is not None and sol.ys is not None
+    ts_vals = sol.ys[0]
+    dense_vals = jax.vmap(sol.evaluate)(ts)
+    assert tree_allclose(ts_vals, dense_vals)
+
+    step_ts = sol.ts[1]
+    step_ys = sol.ys[1]
+    valid = jnp.isfinite(step_ts)
+    for t_step, y_step in zip(step_ts[valid], step_ys[valid]):
+        assert tree_allclose(sol.evaluate(t_step, left=True), y_step)
+        assert tree_allclose(sol.evaluate(t_step, left=False), y_step)
+
+    assert tree_allclose(sol.evaluate(0.1, 0.7), sol.evaluate(0.7) - sol.evaluate(0.1))
+
+    # Backward solve
+    sol_bwd = diffrax.diffeqsolve(
+        term,
+        solver,
+        t0=1.0,
+        t1=0.0,
+        dt0=-0.5,
+        y0=jnp.array(1.0),
+        saveat=diffrax.SaveAt(steps=True, dense=True),
+    )
+    assert sol_bwd.ys is not None
+    assert tree_allclose(
+        sol_bwd.evaluate(0.5, left=True), sol_bwd.evaluate(0.5, left=False)
+    )
+    assert tree_allclose(sol_bwd.evaluate(0.5), sol_bwd.ys[0])
+    assert tree_allclose(sol_bwd.evaluate(0.0), sol_bwd.ys[1])
+    for t in (0.1, 0.25, 0.6, 0.75, 0.9):
+        t_arr = jnp.asarray(t)
+        _, jvp_deriv = jax.jvp(sol_bwd.evaluate, (t_arr,), (jnp.ones_like(t_arr),))
+        assert tree_allclose(sol_bwd.derivative(t_arr), jvp_deriv)
+
+    # interpolation_cls preserves value equality / hashability for JIT caching
+    other = diffrax.HalfSolver(diffrax.Euler())
+    assert solver.interpolation_cls == other.interpolation_cls
+    assert hash(solver.interpolation_cls) == hash(other.interpolation_cls)
+
+
 def test_instance_check():
     assert isinstance(diffrax.HalfSolver(diffrax.Euler()), diffrax.Euler)
     assert not isinstance(diffrax.HalfSolver(diffrax.Euler()), diffrax.Heun)

@@ -1,4 +1,5 @@
 import abc
+import dataclasses
 from collections.abc import Callable
 from typing import (
     Any,
@@ -11,6 +12,7 @@ from typing import (
 )
 
 import equinox as eqx
+import jax
 import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
@@ -22,7 +24,7 @@ if TYPE_CHECKING:
 else:
     from equinox import AbstractClassVar, AbstractVar
 from equinox.internal import ω
-from jaxtyping import PyTree
+from jaxtyping import Array, PyTree
 
 from .._custom_types import Args, BoolScalarLike, DenseInfo, RealScalarLike, VF, Y
 from .._heuristics import is_sde
@@ -247,6 +249,73 @@ class AbstractWrappedSolver(AbstractSolver[_SolverState]):
     solver: AbstractVar[AbstractSolver]
 
 
+class _HalfInterpolation(AbstractLocalInterpolation):
+    t0: RealScalarLike
+    t1: RealScalarLike
+    thalf: RealScalarLike
+    interp1: AbstractLocalInterpolation
+    interp2: AbstractLocalInterpolation
+
+    def __init__(
+        self,
+        *,
+        t0: RealScalarLike,
+        t1: RealScalarLike,
+        dense_info1: DenseInfo,
+        dense_info2: DenseInfo,
+        interpolation_cls: Callable[..., AbstractLocalInterpolation],
+    ):
+        self.t0 = t0
+        self.t1 = t1
+        with jax.numpy_dtype_promotion("standard"):
+            self.thalf = t0 + 0.5 * (t1 - t0)
+        self.interp1 = interpolation_cls(t0=t0, t1=self.thalf, **dense_info1)
+        self.interp2 = interpolation_cls(t0=self.thalf, t1=t1, **dense_info2)
+
+    def evaluate(
+        self, t0: RealScalarLike, t1: RealScalarLike | None = None, left: bool = True
+    ) -> PyTree[Array]:
+        if t1 is not None:
+            return (
+                self.evaluate(t1, left=left) ** ω - self.evaluate(t0, left=left) ** ω
+            ).ω
+        with jax.numpy_dtype_promotion("standard"):
+            use_first = t0 <= self.thalf if left else t0 < self.thalf
+        val1 = self.interp1.evaluate(t0, left=left)
+        val2 = self.interp2.evaluate(t0, left=left)
+        with jax.numpy_dtype_promotion("standard"):
+            return jtu.tree_map(lambda a, b: jnp.where(use_first, a, b), val1, val2)
+
+    def derivative(self, t: RealScalarLike, left: bool = True) -> PyTree[Array]:
+        with jax.numpy_dtype_promotion("standard"):
+            use_first = t <= self.thalf if left else t < self.thalf
+        deriv1 = self.interp1.derivative(t, left=left)
+        deriv2 = self.interp2.derivative(t, left=left)
+        with jax.numpy_dtype_promotion("standard"):
+            return jtu.tree_map(lambda a, b: jnp.where(use_first, a, b), deriv1, deriv2)
+
+
+@dataclasses.dataclass(frozen=True)
+class _HalfInterpolationCls:
+    interpolation_cls: Callable[..., AbstractLocalInterpolation]
+
+    def __call__(
+        self,
+        *,
+        t0: RealScalarLike,
+        t1: RealScalarLike,
+        dense_info1: DenseInfo,
+        dense_info2: DenseInfo,
+    ) -> _HalfInterpolation:
+        return _HalfInterpolation(
+            t0=t0,
+            t1=t1,
+            dense_info1=dense_info1,
+            dense_info2=dense_info2,
+            interpolation_cls=self.interpolation_cls,
+        )
+
+
 class HalfSolver(
     AbstractAdaptiveSolver[_SolverState], AbstractWrappedSolver[_SolverState]
 ):
@@ -277,7 +346,7 @@ class HalfSolver(
 
     @property
     def interpolation_cls(self):  # pyright: ignore
-        return self.solver.interpolation_cls
+        return _HalfInterpolationCls(self.solver.interpolation_cls)
 
     @property
     def term_compatible_contr_kwargs(self):
@@ -323,18 +392,18 @@ class HalfSolver(
         original_solver_state = solver_state
         thalf = t0 + 0.5 * (t1 - t0)
 
-        yhalf, _, _, solver_state, result1 = self.solver.step(
+        yhalf, _, dense_info1, solver_state, result1 = self.solver.step(
             terms, t0, thalf, y0, args, solver_state, made_jump
         )
-        y1, _, _, solver_state, result2 = self.solver.step(
+        y1, _, dense_info2, solver_state, result2 = self.solver.step(
             terms, thalf, t1, yhalf, args, solver_state, made_jump=False
         )
 
-        # TODO: use dense_info from the pair of half-steps instead
-        y1_alt, _, dense_info, _, result3 = self.solver.step(
+        y1_alt, _, _, _, result3 = self.solver.step(
             terms, t0, t1, y0, args, original_solver_state, made_jump
         )
 
+        dense_info = dict(dense_info1=dense_info1, dense_info2=dense_info2)
         y_error = (y1**ω - y1_alt**ω).call(jnp.abs).ω
         result = update_result(result1, update_result(result2, result3))
 
