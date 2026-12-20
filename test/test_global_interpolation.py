@@ -388,3 +388,37 @@ def test_dense_interpolation_vmap(solver, getkey):
         diffrax.Ralston: 1e-3,
     }.get(type(solver), 1e-6)
     assert tree_allclose(derivs, true_derivs, atol=deriv_tol, rtol=deriv_tol)
+
+
+def test_evaluate_increment_pytree():
+    ts = jnp.array([0.0, 1.0, 2.0])
+    ys = {"a": jnp.array([0.0, 2.0, 4.0]), "b": (jnp.array([1.0, 3.0, 5.0]),)}
+
+    linear = diffrax.LinearInterpolation(ts=ts, ys=ys)
+    inc = linear.evaluate(0.5, 1.5)
+    expected = jtu.tree_map(
+        lambda a, b: b - a, linear.evaluate(0.5), linear.evaluate(1.5)
+    )
+    assert tree_allclose(inc, expected)
+
+    coeffs = diffrax.backward_hermite_coefficients(ts=ts, ys=ys)
+    cubic = diffrax.CubicInterpolation(ts=ts, coeffs=coeffs)
+    inc = cubic.evaluate(0.5, 1.5)
+    expected = jtu.tree_map(
+        lambda a, b: b - a, cubic.evaluate(0.5), cubic.evaluate(1.5)
+    )
+    assert tree_allclose(inc, expected)
+
+    term = diffrax.ODETerm(lambda t, y, args: {"a": 1.0, "b": (2.0,)})
+    sol = diffrax.diffeqsolve(
+        term,
+        diffrax.Tsit5(),
+        t0=0.0,
+        t1=2.0,
+        dt0=0.5,
+        y0={"a": jnp.array(0.0), "b": (jnp.array(1.0),)},
+        saveat=diffrax.SaveAt(dense=True),
+    )
+    inc = sol.evaluate(0.5, 1.5)
+    expected = jtu.tree_map(lambda a, b: b - a, sol.evaluate(0.5), sol.evaluate(1.5))
+    assert tree_allclose(inc, expected)
