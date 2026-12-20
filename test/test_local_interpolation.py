@@ -58,3 +58,20 @@ def test_third_order_hermite():
         t0=t0, t1=t1, y0=y0, y1=y1, k0=k0, k1=k1
     )
     assert tree_allclose(interp.evaluate(2.6), y(2.6))
+
+
+def test_third_order_hermite_increment_pytree():
+    t0 = 2.0
+    t1 = 3.9
+    y0 = {"a": jnp.array(1.0), "b": (jnp.array(2.0),)}
+    y1 = {"a": jnp.array(3.0), "b": (jnp.array(5.0),)}
+    k0 = {"a": jnp.array(0.5), "b": (jnp.array(1.0),)}
+    k1 = {"a": jnp.array(1.5), "b": (jnp.array(2.0),)}
+    interp = diffrax.ThirdOrderHermitePolynomialInterpolation(
+        t0=t0, t1=t1, y0=y0, y1=y1, k0=k0, k1=k1
+    )
+    inc = interp.evaluate(2.2, 3.4)
+    expected = jax.tree_util.tree_map(
+        lambda a, b: b - a, interp.evaluate(2.2), interp.evaluate(3.4)
+    )
+    assert tree_allclose(inc, expected)
