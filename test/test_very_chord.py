@@ -84,3 +84,83 @@ def test_very_chord():
         )
         assert sol.result == optx.RESULTS.successful
         assert tree_allclose(fn(sol.value, args), zero, rtol=tol, atol=tol)
+
+
+def test_very_chord_divergence_stays_finite_under_autodiff():
+    with jax.enable_x64(), jax.debug_nans(True):
+
+        def vf(t, y, k):
+            return k * t * (1.0 - y**2)
+
+        def solve(k, adjoint):
+            sol = diffrax.diffeqsolve(
+                diffrax.ODETerm(vf),
+                diffrax.Kvaerno3(),
+                t0=0.0,
+                t1=0.03,
+                dt0=0.03,
+                y0=jnp.asarray(0.0),
+                args=k,
+                stepsize_controller=diffrax.PIDController(rtol=1e-6, atol=1e-9),
+                adjoint=adjoint,
+            )
+            assert sol.ys is not None
+            return sol.ys[-1]
+
+        k = jnp.asarray(1e6)
+        primal = solve(k, diffrax.ForwardMode())
+        jvp_p, jvp_t = jax.jvp(
+            lambda q: solve(q, diffrax.ForwardMode()), (k,), (jnp.ones_like(k),)
+        )
+        grad = jax.grad(lambda q: solve(q, diffrax.RecursiveCheckpointAdjoint()))(k)
+
+        assert jnp.isfinite(primal) and jnp.allclose(primal, 1.0, atol=1e-9)
+        assert jnp.isfinite(jvp_p) and jnp.isfinite(jvp_t)
+        assert jnp.isfinite(grad)
+        assert jnp.allclose(jvp_t, grad, rtol=1e-5, atol=1e-18)
+
+
+def test_very_chord_multiscale_and_step1_overflow():
+    with jax.enable_x64(), jax.debug_nans(True):
+        solver = diffrax.VeryChord(rtol=1e-6, atol=1e-12)
+
+        # Multi-scale converging system: large component has tiny absolute drift
+        # well inside rtol * |y_big|, while small component contracts cleanly.
+        def multiscale_fn(y, _):
+            big, small = y
+            return (
+                (big - 1e12) + 1e4 * (small - 1e-3) ** 2,
+                (small - 1e-3) + 0.2 * (small - 1e-3) ** 2,
+            )
+
+        y0 = (jnp.asarray(1e12 + 1e-4), jnp.asarray(1e-3 + 1e-4))
+        sol = optx.root_find(multiscale_fn, solver, y0, None, max_steps=20)
+        assert sol.result == optx.RESULTS.successful
+
+        # Step-1 subtraction overflow (`diff` finite, `new_y = -inf`, which makes
+        # `diff / scale == 0.0`) must not be mistaken for convergence and must roll
+        # back to finite `y0` immediately as `nonlinear_divergence`.
+        def blowup_subtract(y, _):
+            return (y + 1e308) + 1e308
+
+        sol_div = optx.root_find(
+            blowup_subtract,
+            solver,
+            jnp.asarray(-1e308),
+            None,
+            max_steps=10,
+            throw=False,
+        )
+        assert sol_div.result == optx.RESULTS.nonlinear_divergence
+        assert sol_div.stats["num_steps"] == 1
+        assert jnp.isfinite(sol_div.value)
+
+        # Linear-solve overflow must also roll `value` back to finite `y0`.
+        def blowup_linsolve(y, _):
+            return 1e-300 * y - 1e200
+
+        sol_lin = optx.root_find(
+            blowup_linsolve, solver, jnp.asarray(1.0), None, max_steps=10, throw=False
+        )
+        assert sol_lin.result != optx.RESULTS.successful
+        assert jnp.isfinite(sol_lin.value)
