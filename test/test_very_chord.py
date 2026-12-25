@@ -141,16 +141,16 @@ def test_very_chord_multiscale_and_step1_overflow():
         sol = optx.root_find(multiscale_fn, solver, y0, None, max_steps=20)
         assert sol.result == optx.RESULTS.successful
 
-        # Step-1 subtraction overflow (`diff` finite, `new_y = -inf`, which makes
+        # Step-1 subtraction overflow (`diff` finite, `new_y = inf`, which makes
         # `diff / scale == 0.0`) must not be mistaken for convergence and must roll
         # back to finite `y0`.
         def blowup_subtract(y, _):
-            return (y + 1e308) + 1e308
+            return 1e308 - 0.5 * y
 
         sol_div = optx.root_find(
             blowup_subtract,
             solver,
-            jnp.asarray(-1e308),
+            jnp.asarray(1e308),
             None,
             max_steps=10,
             throw=False,
