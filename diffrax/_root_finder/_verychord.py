@@ -133,33 +133,21 @@ class VeryChord(optx.AbstractRootFinder):
         with jax.numpy_dtype_promotion("standard"):
             scale = (self.atol + self.rtol * ω(new_y).call(jnp.abs)).ω
             diffsize = self.norm((diff**ω / scale**ω).ω)
+            # `diffsize` is relative to `new_y`, so it saturates at `1 / rtol` if
+            # `new_y` blows up. Measure the rate relative to `y` instead, which is what
+            # `state.diffsize` is relative to.
             prev_scale = (self.atol + self.rtol * ω(y).call(jnp.abs)).ω
-            prev_scale_diffsize = self.norm((diff**ω / prev_scale**ω).ω)
-        next_step = state.step + 1
-        new_y_leaves = jtu.tree_leaves(new_y)
-        if len(new_y_leaves) == 0:
-            all_finite = jnp.isfinite(diffsize)
-        else:
-            all_finite = jnp.isfinite(diffsize) & jnp.all(
-                jnp.stack([jnp.all(jnp.isfinite(x)) for x in new_y_leaves])
-            )
-        # Measuring `diff` against `new_y` alone saturates `diffsize` at `1 / rtol`
-        # during multiplicative blow-up (`|new_y| >> |y|`). Comparing against `y`'s
-        # scale keeps consecutive steps in the same component-wise norm, and rolling
-        # back `new_y` keeps iterates finite for `lineax` under implicit autodiff.
-        denom = jnp.where(
-            jnp.isfinite(state.diffsize) & (state.diffsize > 0), state.diffsize, 1.0
+            rate = self.norm((diff**ω / prev_scale**ω).ω) / state.diffsize
+        finite = jtu.tree_map(lambda x: jnp.all(jnp.isfinite(x)), new_y)
+        finite = jtu.tree_reduce(jnp.logical_and, finite, jnp.array(True))
+        diverged = (state.step >= 1) & jnp.invert(_small(diffsize)) & _diverged(rate)
+        # Return the last good iterate, so that autodiff linearises at a finite point.
+        bad = diverged | jnp.invert(finite)
+        prev_y = jtu.tree_map(
+            lambda a, b: jnp.where(state.step == 0, a, a + b), y, state.diff
         )
-        numer = jnp.where(
-            jnp.isfinite(state.diffsize) & (state.diffsize > 0),
-            jnp.maximum(diffsize, prev_scale_diffsize),
-            0.0,
-        )
-        step_rate = numer / denom
-        bad = (
-            (next_step >= 2) & jnp.invert(_small(diffsize)) & _diverged(step_rate)
-        ) | jnp.invert(all_finite)
-        new_y = jtu.tree_map(lambda a, b: jnp.where(bad, b, a), new_y, y)
+        new_y = jtu.tree_map(lambda a, b: jnp.where(bad, a, b), prev_y, new_y)
+        diff = jtu.tree_map(lambda x: jnp.where(bad, 0, x), diff)
         diffsize = jnp.where(bad, jnp.inf, diffsize)
         new_state = _VeryChordState(
             linear_state=state.linear_state,
@@ -167,7 +155,7 @@ class VeryChord(optx.AbstractRootFinder):
             diffsize=diffsize,
             diffsize_prev=state.diffsize,
             result=optx.RESULTS.promote(sol.result),
-            step=next_step,
+            step=state.step + 1,
         )
         return new_y, new_state, aux
 
@@ -182,24 +170,15 @@ class VeryChord(optx.AbstractRootFinder):
     ):
         del fn, y, args, options, tags
         # TODO(kidger): perform only one iteration when solving a linear system!
-        nonfinite = (state.step >= 1) & jnp.invert(jnp.isfinite(state.diffsize))
         at_least_two = state.step >= 2
-        finite_pair = (
-            jnp.isfinite(state.diffsize)
-            & jnp.isfinite(state.diffsize_prev)
-            & (state.diffsize_prev > 0)
-        )
-        safe_curr = jnp.where(finite_pair, state.diffsize, 0.0)
-        safe_prev = jnp.where(finite_pair, state.diffsize_prev, 1.0)
-        rate = safe_curr / safe_prev
-        denom_rate = jnp.where(rate == 1, 1.0, 1 - rate)
-        factor = jnp.where(rate == 1, jnp.inf, safe_curr * rate / denom_rate)
-        small = jnp.isfinite(state.diffsize) & _small(state.diffsize)
-        diverged = nonfinite | _diverged(rate)
-        converged = finite_pair & _converged(factor, self.kappa)
-        terminate = nonfinite | (at_least_two & (small | diverged | converged))
+        rate = state.diffsize / state.diffsize_prev
+        factor = state.diffsize * rate / (1 - rate)
+        small = _small(state.diffsize)
+        diverged = _diverged(rate)
+        converged = _converged(factor, self.kappa)
+        terminate = at_least_two & (small | diverged | converged)
         terminate_result = optx.RESULTS.where(
-            nonfinite | (at_least_two & jnp.invert(small) & diverged),
+            at_least_two & jnp.invert(small) & diverged,
             optx.RESULTS.nonlinear_divergence,
             optx.RESULTS.successful,
         )

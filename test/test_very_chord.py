@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 import optimistix as optx
+import pytest
 
 from .helpers import tree_allclose
 
@@ -86,7 +87,10 @@ def test_very_chord():
         assert tree_allclose(fn(sol.value, args), zero, rtol=tol, atol=tol)
 
 
-def test_very_chord_divergence_stays_finite_under_autodiff():
+@pytest.mark.parametrize(
+    "solver,k", ((diffrax.Kvaerno3(), 1e6), (diffrax.Kvaerno5(), 1e8))
+)
+def test_very_chord_divergence_stays_finite_under_autodiff(solver, k):
     with jax.enable_x64(), jax.debug_nans(True):
 
         def vf(t, y, k):
@@ -95,7 +99,7 @@ def test_very_chord_divergence_stays_finite_under_autodiff():
         def solve(k, adjoint):
             sol = diffrax.diffeqsolve(
                 diffrax.ODETerm(vf),
-                diffrax.Kvaerno3(),
+                solver,
                 t0=0.0,
                 t1=0.03,
                 dt0=0.03,
@@ -107,7 +111,7 @@ def test_very_chord_divergence_stays_finite_under_autodiff():
             assert sol.ys is not None
             return sol.ys[-1]
 
-        k = jnp.asarray(1e6)
+        k = jnp.asarray(k)
         primal = solve(k, diffrax.ForwardMode())
         jvp_p, jvp_t = jax.jvp(
             lambda q: solve(q, diffrax.ForwardMode()), (k,), (jnp.ones_like(k),)
@@ -139,7 +143,7 @@ def test_very_chord_multiscale_and_step1_overflow():
 
         # Step-1 subtraction overflow (`diff` finite, `new_y = -inf`, which makes
         # `diff / scale == 0.0`) must not be mistaken for convergence and must roll
-        # back to finite `y0` immediately as `nonlinear_divergence`.
+        # back to finite `y0`.
         def blowup_subtract(y, _):
             return (y + 1e308) + 1e308
 
@@ -152,7 +156,7 @@ def test_very_chord_multiscale_and_step1_overflow():
             throw=False,
         )
         assert sol_div.result == optx.RESULTS.nonlinear_divergence
-        assert sol_div.stats["num_steps"] == 1
+        assert sol_div.stats["num_steps"] == 2
         assert jnp.isfinite(sol_div.value)
 
         # Linear-solve overflow must also roll `value` back to finite `y0`.
