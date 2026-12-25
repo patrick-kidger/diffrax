@@ -534,3 +534,22 @@ def test_clip_and_snap_respects_rejected_step_and_closer_target():
     assert sol.ts is not None
     assert jnp.any(sol.ts == step_t)
     assert jnp.any(sol.ts == eqxi.nextafter(jump_t))
+
+
+def test_nested_step_ts_does_not_snap_over_inner_jump_ts():
+    # The outer controller must not snap onto a point that the inner one treats as a
+    # jump, as the step would then end on the wrong side of the discontinuity.
+    inner = diffrax.ClipStepSizeController(
+        diffrax.PIDController(rtol=1e-6, atol=1e-6), jump_ts=[0.5]
+    )
+    sol = diffrax.diffeqsolve(
+        diffrax.ODETerm(lambda t, y, args: jnp.where(t < 0.5, -1.0, 5.0) * y),
+        diffrax.Tsit5(),
+        0.0,
+        1.0,
+        1 / 24,
+        jnp.array(1.0),
+        stepsize_controller=diffrax.ClipStepSizeController(inner, step_ts=[0.5]),
+        max_steps=4096,
+    )
+    assert int(sol.stats["num_steps"]) < 30
