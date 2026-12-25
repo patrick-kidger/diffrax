@@ -133,6 +133,22 @@ class VeryChord(optx.AbstractRootFinder):
         with jax.numpy_dtype_promotion("standard"):
             scale = (self.atol + self.rtol * ω(new_y).call(jnp.abs)).ω
             diffsize = self.norm((diff**ω / scale**ω).ω)
+            # `diffsize` is relative to `new_y`, so it saturates at `1 / rtol` if
+            # `new_y` blows up. Measure the rate relative to `y` instead, which is what
+            # `state.diffsize` is relative to.
+            prev_scale = (self.atol + self.rtol * ω(y).call(jnp.abs)).ω
+            rate = self.norm((diff**ω / prev_scale**ω).ω) / state.diffsize
+        finite = jtu.tree_map(lambda x: jnp.all(jnp.isfinite(x)), new_y)
+        finite = jtu.tree_reduce(jnp.logical_and, finite, jnp.array(True))
+        diverged = (state.step >= 1) & jnp.invert(_small(diffsize)) & _diverged(rate)
+        # Return the last good iterate, so that autodiff linearises at a finite point.
+        bad = diverged | jnp.invert(finite)
+        prev_y = jtu.tree_map(
+            lambda a, b: jnp.where(state.step == 0, a, a + b), y, state.diff
+        )
+        new_y = jtu.tree_map(lambda a, b: jnp.where(bad, a, b), prev_y, new_y)
+        diff = jtu.tree_map(lambda x: jnp.where(bad, 0, x), diff)
+        diffsize = jnp.where(bad, jnp.inf, diffsize)
         new_state = _VeryChordState(
             linear_state=state.linear_state,
             diff=diff,
