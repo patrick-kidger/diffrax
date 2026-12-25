@@ -61,6 +61,17 @@ def _get_t(i: IntScalarLike, ts: Array) -> RealScalarLike:
         return jnp.where(i == len(ts), jnp.inf, ts[i_min_len])
 
 
+def _get_clip_target(
+    i: IntScalarLike,
+    ts: Array,
+    prevbefore: bool,
+) -> FloatScalarLike:
+    _t = _get_t(i, ts)
+    if prevbefore:
+        _t = jnp.where(jnp.isfinite(_t), eqxi.prevbefore(_t), _t)
+    return _t
+
+
 def _clip_t(
     t: FloatScalarLike,
     i: IntScalarLike,
@@ -69,10 +80,34 @@ def _clip_t(
 ) -> FloatScalarLike:
     assert jnp.issubdtype(jnp.result_type(t), jnp.floating)
     assert jnp.result_type(t) == jnp.result_type(ts)
-    _t = _get_t(i, ts)
-    if prevbefore:
-        _t = eqxi.prevbefore(_t)
-    return jnp.minimum(_t, t)
+    return jnp.minimum(_get_clip_target(i, ts, prevbefore), t)
+
+
+def _has_jump_at(controller, t: FloatScalarLike) -> BoolScalarLike:
+    matched: BoolScalarLike = False
+    while isinstance(controller, ClipStepSizeController):
+        if controller.jump_ts is not None:
+            matched = matched | jnp.any(controller.jump_ts == t)
+        controller = controller.controller
+    return matched
+
+
+def _clip_and_snap_t(
+    t: FloatScalarLike,
+    t0: FloatScalarLike,
+    target: FloatScalarLike,
+    snap: BoolScalarLike,
+) -> FloatScalarLike:
+    t_dtype = jnp.result_type(t)
+    assert jnp.issubdtype(t_dtype, jnp.floating)
+    assert t_dtype == jnp.result_type(target)
+    t = jnp.minimum(target, t)
+    # Snap steps that end within a few ULP of `target` onto `target` so the next step
+    # is not a tiny sliver that forces adaptive controllers to shrink and regrow. Only
+    # snap on accepted steps so rejections cannot undo a step-size shrink.
+    tol = 8 * jnp.finfo(t_dtype).eps * jnp.maximum(jnp.abs(t0), jnp.abs(target))
+    near_target = snap & jnp.isfinite(target) & (target - t <= tol)
+    return jnp.where(near_target, target, t)
 
 
 def _bump_next_t0(next_t0, ts):
@@ -265,6 +300,8 @@ class ClipStepSizeController(
         )
         _assert_floating(t1, "controller.init(...)", t_dtype)
 
+        step_target: FloatScalarLike = jnp.asarray(jnp.inf, dtype=t_dtype)
+        jump_target: FloatScalarLike = jnp.asarray(jnp.inf, dtype=t_dtype)
         if self.step_ts is None:
             step_info = None
         else:
@@ -275,7 +312,7 @@ class ClipStepSizeController(
                 "time (the result type of `t0`, `t1`, `dt0`, `SaveAt(ts=...)` etc.)",
             )
             step_index = jnp.searchsorted(step_ts, t0, side="right")
-            t1 = _clip_t(t1, step_index, step_ts, False)
+            step_target = _get_clip_target(step_index, step_ts, False)
             step_info = (step_index, step_ts)
 
         if self.jump_ts is None:
@@ -288,8 +325,17 @@ class ClipStepSizeController(
                 "time (the result type of `t0`, `t1`, `dt0`, `SaveAt(ts=...)` etc.)",
             )
             jump_index = jnp.searchsorted(jump_ts, t0, side="right")
-            t1 = _clip_t(t1, jump_index, jump_ts, True)
+            jump_target = _get_clip_target(jump_index, jump_ts, True)
             jump_info = (jump_index, jump_ts)
+
+        if (self.step_ts is not None) or (self.jump_ts is not None):
+            clip_target = jnp.minimum(step_target, jump_target)
+            can_snap: BoolScalarLike = jnp.where(
+                step_target < jump_target,
+                jnp.logical_not(_has_jump_at(self.controller, step_target)),
+                True,
+            )
+            t1 = _clip_and_snap_t(t1, t0, clip_target, can_snap)
 
         if self.store_rejected_steps is None:
             reject_info = None
@@ -352,25 +398,8 @@ class ClipStepSizeController(
 
             keep_step = jax.pure_callback(callback, keep_step, keep_step, t1)
 
-        if controller_state.step_info is None:
-            step_info = None
-        else:
-            step_index, step_ts = controller_state.step_info
-            # We actually bump `next_t0` past any `step_ts` whilst checking where to
-            # clip `next_t1`. This is in case we have a set up like the following:
-            # ```python
-            # ClipStepSizeController(
-            #     ClipStepSizeController(..., step_ts=[x]), jump_ts=[x]
-            # )
-            # ```
-            # with a single value `x`. Otherwise in this case, the outer controller will
-            # propose a step over the interval [something, prevbefore(x)], then on the
-            # next step the inner controller will propose a step over [prevbefore(x), x]
-            # which definitely isn't desired!
-            _next_t0, _ = _bump_next_t0(next_t0, step_ts)
-            step_index = _find_idx_with_hint(_next_t0, step_ts, step_index)
-            next_t1 = _clip_t(next_t1, step_index, step_ts, False)
-            step_info = step_index, step_ts
+        step_target: FloatScalarLike = jnp.asarray(jnp.inf, dtype=t_dtype)
+        jump_target: FloatScalarLike = jnp.asarray(jnp.inf, dtype=t_dtype)
         if controller_state.jump_info is None:
             jump_info = None
         else:
@@ -396,8 +425,37 @@ class ClipStepSizeController(
             next_t1 = jnp.maximum(eqxi.nextafter(next_t0), next_t1)
             made_jump = made_jump | made_jump2
             jump_index = _find_idx_with_hint(next_t0, jump_ts, jump_index)
-            next_t1 = _clip_t(next_t1, jump_index, jump_ts, True)
+            jump_target = _get_clip_target(jump_index, jump_ts, True)
             jump_info = jump_index, jump_ts
+        if controller_state.step_info is None:
+            step_info = None
+        else:
+            step_index, step_ts = controller_state.step_info
+            # We actually bump `next_t0` past any `step_ts` whilst checking where to
+            # clip `next_t1`. This is in case we have a set up like the following:
+            # ```python
+            # ClipStepSizeController(
+            #     ClipStepSizeController(..., step_ts=[x]), jump_ts=[x]
+            # )
+            # ```
+            # with a single value `x`. Otherwise in this case, the outer controller will
+            # propose a step over the interval [something, prevbefore(x)], then on the
+            # next step the inner controller will propose a step over [prevbefore(x), x]
+            # which definitely isn't desired!
+            _next_t0, _ = _bump_next_t0(next_t0, step_ts)
+            step_index = _find_idx_with_hint(_next_t0, step_ts, step_index)
+            step_target = _get_clip_target(step_index, step_ts, False)
+            step_info = step_index, step_ts
+        if (step_info is not None) or (jump_info is not None):
+            clip_target = jnp.minimum(step_target, jump_target)
+            can_snap: BoolScalarLike = jnp.where(
+                step_target < jump_target,
+                jnp.logical_not(_has_jump_at(self.controller, step_target)),
+                True,
+            )
+            next_t1 = _clip_and_snap_t(
+                next_t1, next_t0, clip_target, keep_step & can_snap
+            )
         if controller_state.reject_info is None:
             reject_info = None
         else:
